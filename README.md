@@ -4,6 +4,18 @@
 
 > 本玩法为玩具级参考工具，读数未经计量校准，不能作为标准声级计，也不可用于法定、安全或职业健康相关的测量。
 
+## 界面预览
+
+真机 240×320 圆屏直出，等比放大 2 倍。截图为已发布版本，顶栏仍显示 `BAT 96%`；当前版本顶栏改为显示电池电压与两位小数电量（如 `4.14V 96.15%`），其余一致。
+
+| A 计权 · FAST | C 计权 · FAST | Z 计权 · FAST |
+| --- | --- | --- |
+| ![](screenshots/01-A-fast.png) | ![](screenshots/02-C-fast.png) | ![](screenshots/03-Z-fast.png) |
+
+| A 计权 · SLOW | HOLD 冻结 | 校准态 |
+| --- | --- | --- |
+| ![](screenshots/04-A-slow.png) | ![](screenshots/05-A-hold.png) | ![](screenshots/06-calibrate.png) |
+
 ## 玩法
 
 - 中间大数字：实时声压级（默认 A 计权、FAST）
