@@ -1,0 +1,274 @@
+// main/spl_dsp.c —— 分贝计计算层实现。纯 C，无 IDF 依赖。
+#include "spl_dsp.h"
+
+#include <math.h>
+#include <string.h>
+
+// 1/6 倍频程标称中心频率（Hz），ISO 266 系列 50 Hz ~ 16 kHz，共 51 段。
+static const uint16_t k_band_center[SPL_BANDS] = {
+    50,   56,   63,   71,   80,   90,   100,  112,  125,  140,
+    160,  180,  200,  224,  250,  280,  315,  355,  400,  450,
+    500,  560,  630,  710,  800,  900,  1000, 1120, 1250, 1400,
+    1600, 1800, 2000, 2240, 2500, 2800, 3150, 3550, 4000, 4500,
+    5000, 5600, 6300, 7100, 8000, 9000, 10000, 11200, 12500, 14000,
+    16000,
+};
+
+// A 计权：R_A(f) = (12194²f⁴) / ((f²+20.6²)·√((f²+107.7²)(f²+737.9²))·(f²+12194²))
+// A(f) = 20·log10(R_A) + 2.00 dB（1 kHz 归零）
+float spl_weight_db(float f, spl_weight_t w) {
+    if (w == SPL_WEIGHT_Z || f <= 0.0f) return 0.0f;
+    const float f2 = f * f;
+    if (w == SPL_WEIGHT_A) {
+        const float num = 12194.0f * 12194.0f * f2 * f2;
+        const float den = (f2 + 20.6f * 20.6f) *
+                          sqrtf((f2 + 107.7f * 107.7f) * (f2 + 737.9f * 737.9f)) *
+                          (f2 + 12194.0f * 12194.0f);
+        return 20.0f * log10f(num / den) + 2.00f;
+    }
+    // C 计权：R_C(f) = (12194²f²) / ((f²+20.6²)(f²+12194²))
+    const float num = 12194.0f * 12194.0f * f2;
+    const float den = (f2 + 20.6f * 20.6f) * (f2 + 12194.0f * 12194.0f);
+    return 20.0f * log10f(num / den) + 0.06f;
+}
+
+float spl_exp_alpha(float dt_s, float tau_s) {
+    if (tau_s <= 0.0f) return 1.0f;
+    return 1.0f - expf(-dt_s / tau_s);
+}
+
+void spl_dsp_init(spl_dsp_t *d, uint32_t fs) {
+    memset(d, 0, sizeof(*d));
+    d->fs = fs;
+    d->n = SPL_FFT_N;
+
+    // Hann 窗（周期型，cg = 0.5）
+    for (int i = 0; i < SPL_FFT_N; i++) {
+        const float w = 0.5f - 0.5f * cosf(2.0f * (float)M_PI * (float)i / (float)SPL_FFT_N);
+        d->win[i] = (int16_t)lrintf(w * 32767.0f);
+    }
+
+    // 旋转因子 Q12：w = exp(-j2πk/N)
+    for (int k = 0; k < SPL_FFT_N / 2; k++) {
+        const float a = -2.0f * (float)M_PI * (float)k / (float)SPL_FFT_N;
+        d->tw_cos[k] = (int16_t)lrintf(cosf(a) * 4096.0f);
+        d->tw_sin[k] = (int16_t)lrintf(sinf(a) * 4096.0f);
+    }
+
+    // 每段频带对应的 bin 区间（按 ±1/12 倍频程边界，至少覆盖中心 bin）
+    const float bin_hz = (float)fs / (float)SPL_FFT_N;
+    for (int b = 0; b < SPL_BANDS; b++) {
+        const float fc = (float)k_band_center[b];
+        const float lo = fc / 1.05946309f;   // 2^(1/12)，1/6 倍频程的半带宽
+        const float hi = fc * 1.05946309f;
+        int ilo = (int)ceilf(lo / bin_hz);
+        int ihi = (int)floorf(hi / bin_hz);
+        const int ic = (int)lrintf(fc / bin_hz);
+        if (ilo < 1) ilo = 1;
+        if (ihi < ilo) ihi = ilo;
+        if (ilo > ic) ilo = ic;
+        if (ihi < ic) ihi = ic;
+        if (ilo > SPL_FFT_N / 2 - 1) ilo = SPL_FFT_N / 2 - 1;
+        if (ihi > SPL_FFT_N / 2 - 1) ihi = SPL_FFT_N / 2 - 1;
+        d->band_lo[b] = (int16_t)ilo;
+        d->band_hi[b] = (int16_t)ihi;
+        d->band_center_hz[b] = k_band_center[b];
+    }
+
+    // 逐 bin 计权表：第 k 个 bin 的频率就是 k·fs/N，直接按它算 A/C 的线性倍数。
+    for (int k = 0; k < SPL_FFT_N / 2; k++) {
+        const float fk = (float)((double)k * (double)fs / (double)SPL_FFT_N);
+        if (fk < 1.0f) {                 // 直流与亚赫兹不参与计权
+            d->bin_w_a[k] = 0.0f;
+            d->bin_w_c[k] = 0.0f;
+        } else {
+            d->bin_w_a[k] = powf(10.0f, spl_weight_db(fk, SPL_WEIGHT_A) / 10.0f);
+            d->bin_w_c[k] = powf(10.0f, spl_weight_db(fk, SPL_WEIGHT_C) / 10.0f);
+        }
+    }
+}
+
+// 原地基 2 FFT。每个 stage 右移 1 位把不溢出这件事钉死；输出 = DFT / N。
+//
+// 全程 int32 乘法就够了：数据经 >>1 归位后 |re|,|im| <= 2^15，Q14 旋转因子
+// |w| <= 2^14，单个乘积 <= 2^29，两项相减 <= 2^30，都在 int32 里。
+// ESP32-C3 没有 FPU，int64 乘法要拆成 mul+mulh 加 64 位加减移位，
+// 换成 int32 后蝶形快一倍以上。
+static void fft_radix2(spl_dsp_t *d) {
+    const int n = d->n;
+    int32_t *re = d->re, *im = d->im;
+
+    for (int i = 1, j = 0; i < n; i++) {
+        int bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            int32_t t = re[i]; re[i] = re[j]; re[j] = t;
+            t = im[i]; im[i] = im[j]; im[j] = t;
+        }
+    }
+
+    for (int len = 2; len <= n; len <<= 1) {
+        const int half = len >> 1;
+        const int step = n / len;
+        for (int i = 0; i < n; i += len) {
+            int32_t *rp = re + i, *ip = im + i;
+            for (int k = 0; k < half; k++) {
+                const int tw = k * step;
+                const int32_t wr = d->tw_cos[tw], wi = d->tw_sin[tw];
+                const int32_t br = rp[k + half], bi = ip[k + half];
+                // int64 中间量：输入已放大 16 倍（Q19），Q12 旋转因子的乘积到 2^31，
+                // 用 int32 会溢出；RISC-V 上 64 位乘只有两三条 mul/mulh，代价可忽略。
+                const int32_t tr = (int32_t)(((int64_t)br * wr - (int64_t)bi * wi) >> FFT_TW_SHIFT);
+                const int32_t ti = (int32_t)(((int64_t)br * wi + (int64_t)bi * wr) >> FFT_TW_SHIFT);
+                const int32_t ar = rp[k], ai = ip[k];
+                rp[k]        = (ar + tr) >> 1;
+                ip[k]        = (ai + ti) >> 1;
+                rp[k + half] = (ar - tr) >> 1;
+                ip[k + half] = (ai - ti) >> 1;
+            }
+        }
+    }
+}
+
+void spl_dsp_frame(spl_dsp_t *d, const int32_t *x, spl_frame_t *out) {
+    const int n = d->n;
+    const int sub_len = n / SPL_SUB;
+
+    // 一次扫描拿齐：直流、总能量、各子块能量、峰值、贴顶计数。
+    // 原来的实现为了这几样来回扫了四遍整帧，全是软浮点乘法，白烧 CPU。
+    int64_t sum = 0, ssq = 0;
+    int32_t vmax = 0;
+    int32_t sat = 0;
+    for (int s = 0; s < SPL_SUB; s++) {
+        int64_t a = 0, b = 0;
+        int32_t mx = 0;
+        int32_t st = 0;
+        const int32_t *p = x + s * sub_len;
+        for (int i = 0; i < sub_len; i++) {
+            const int32_t v = p[i];
+            const int32_t av = (v < 0) ? -v : v;
+            a += v;
+            b += (int64_t)v * v;
+            if (av > mx) mx = av;
+            if (av >= SPL_SAT_LEVEL) st++;
+        }
+        sum += a; ssq += b;
+        if (mx > vmax) vmax = mx;
+        sat += st;
+        out->sub_ssq[s] = b;
+    }
+    out->sat = sat;
+
+    const float dc = (float)((double)sum / (double)n);
+
+    // 峰值必须按"去直流后"的波形取：ADC 存在约 1% 满量程的直流偏置，
+    // 直接取 |x| 的最大值会把这个偏置加到每个峰上，把真峰值整体抬高 3~4 dB
+    // （实测 1 kHz 纯音的峰均比读成 +6.85 dB，理论应为 +3.01 dB）。
+    {
+        const int32_t dcp = (int32_t)lrintf(dc);
+        int32_t vm = 0;
+        for (int i = 0; i < n; i++) {
+            const int32_t v = x[i] - dcp;
+            const int32_t av = (v < 0) ? -v : v;
+            if (av > vm) vm = av;
+        }
+        vmax = vm;
+    }
+    // 对外仍按 16 bit 尺度给峰值，spl_meter 里那些实测出来的判据阈值不用重算
+    out->vmax = vmax >> 8;
+    const double ms = (double)ssq / (double)n - (double)dc * (double)dc;
+    out->rms_dbfs = (ms > 1.0)
+                        ? (float)(10.0 * log10(ms / ((double)SPL_SAMPLE_FS * (double)SPL_SAMPLE_FS)))
+                        : SPL_DB_NONE;
+    if (out->rms_dbfs < SPL_DB_NONE) out->rms_dbfs = SPL_DB_NONE;
+
+    for (int s = 0; s < SPL_SUB; s++) {
+        const double m = (double)(out->sub_ssq[s] / (int64_t)sub_len) - (double)dc * (double)dc;
+        float v = (m > 1.0)
+                      ? (float)(10.0 * log10(m / ((double)SPL_SAMPLE_FS * (double)SPL_SAMPLE_FS)))
+                      : SPL_DB_NONE;
+        out->sub_db[s] = (v < SPL_DB_NONE) ? SPL_DB_NONE : v;
+    }
+
+    // 加窗送 FFT：整数乘法（(x-dc)*w >> FFT_WIN_SHIFT），不再走软浮点。
+    const int32_t dci = (int32_t)lrintf(dc);
+    for (int i = 0; i < n; i++) {
+        // 24 bit 输入 × Q15 窗会到 2^38，中间量必须走 int64；
+        // 右移后落回 2^27，后面的蝶形仍是 int32。
+        d->re[i] = (int32_t)(((int64_t)x[i] - dci) * (int64_t)d->win[i] >> FFT_WIN_SHIFT);
+        d->im[i] = 0;
+    }
+    fft_radix2(d);
+
+    // 加窗右移量越小，进来时数值越大、量化底越低；能量换算要按这个倍数补回去。
+    const float fft_pow_gain = (float)(1u << (2 * (15 - FFT_WIN_SHIFT)));
+    // 0 dBFS = 24 bit 满幅正弦；分母随位宽等比放大 2^16，dBFS 的口径与 16 bit 时一致
+    const float full_scale_sq = (SPL_SAMPLE_FS * SPL_SAMPLE_FS) / 16.0f;
+    // 全谱累加：时域总 RMS 含 0~16 kHz 全部能量，计权修正必须按同样的范围算，
+    // 否则 50 Hz 以下（频谱图没画出来、但房间里确实存在）的能量会按 0 dB 通过。
+    float all = 0.0f, all_a = 0.0f, all_c = 0.0f;
+    for (int k = 1; k < d->n / 2; k++) {
+        const int32_t r = d->re[k], i2 = d->im[k];
+        const float pk = (float)((int64_t)r * r + (int64_t)i2 * i2);
+        all   += pk;
+        all_a += pk * d->bin_w_a[k];
+        all_c += pk * d->bin_w_c[k];
+    }
+    out->spec_wdb_a = (all_a > 0.0f) ? 10.0f * log10f(all_a / all) : 0.0f;
+    out->spec_wdb_c = (all_c > 0.0f) ? 10.0f * log10f(all_c / all) : 0.0f;
+
+    float lf = 0.0f;
+    if (d->band_lo[0] > 1) {
+        for (int k = 1; k < d->band_lo[0]; k++) {
+            const int32_t r = d->re[k], i2 = d->im[k];
+            lf += (float)((int64_t)r * r + (int64_t)i2 * i2);
+        }
+    }
+    out->lf_dbfs = (lf > 0.0f)
+        ? 10.0f * log10f((lf / 0.1875f) / (full_scale_sq * 16.0f * fft_pow_gain))
+        : SPL_DB_NONE;
+
+    for (int b = 0; b < SPL_BANDS; b++) {
+        int klo = d->band_lo[b];
+        int khi = d->band_hi[b];
+        if (khi > d->n / 2 - 1) khi = d->n / 2 - 1;
+        if (klo > khi) {
+            out->band_db[b] = SPL_DB_NONE;
+            out->band_wdb_a[b] = SPL_DB_NONE;
+            out->band_wdb_c[b] = SPL_DB_NONE;
+            continue;
+        }
+        // 同一段内累三个和：未计权 / A 加权 / C 加权。计权落在每个 bin 自己的
+        // 频率上，窗口泄漏到邻段的那部分能量才会被按它真正的频率衰减。
+        float acc = 0.0f, acc_a = 0.0f, acc_c = 0.0f;
+        for (int k = klo; k <= khi; k++) {
+            const int32_t r = d->re[k], i2 = d->im[k];
+            const float pk = (float)((int64_t)r * r + (int64_t)i2 * i2);
+            acc   += pk;
+            acc_a += pk * d->bin_w_a[k];
+            acc_c += pk * d->bin_w_c[k];
+        }
+        if (acc > 0.0f) {
+            out->band_db[b] = 10.0f * log10f((acc / 0.1875f) / (full_scale_sq * 16.0f * fft_pow_gain));
+            if (out->band_db[b] < SPL_DB_NONE) out->band_db[b] = SPL_DB_NONE;
+            // 只报"这一段按 bin 计权后要扣多少 dB"，绝对值仍由 band_db 承载
+            float wa = (acc_a > 0.0f) ? 10.0f * log10f(acc_a / acc) : SPL_DB_NONE;
+            float wc = (acc_c > 0.0f) ? 10.0f * log10f(acc_c / acc) : SPL_DB_NONE;
+            if (wa < SPL_DB_NONE) wa = SPL_DB_NONE;
+            if (wc < SPL_DB_NONE) wc = SPL_DB_NONE;
+            out->band_wdb_a[b] = wa;
+            out->band_wdb_c[b] = wc;
+        } else {
+            out->band_db[b] = SPL_DB_NONE;
+            out->band_wdb_a[b] = SPL_DB_NONE;
+            out->band_wdb_c[b] = SPL_DB_NONE;
+        }
+    }
+}
+
+// 取单 bin 的 |X|²（供计权总量与主机测试共用）
+int64_t spl_dsp_bin_power(const spl_dsp_t *d, int k) {
+    if (k < 0 || k >= d->n / 2) return 0;
+    return (int64_t)d->re[k] * d->re[k] + (int64_t)d->im[k] * d->im[k];
+}

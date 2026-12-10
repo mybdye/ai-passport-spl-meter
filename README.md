@@ -1,0 +1,61 @@
+# 分贝计 · AI Passport 声级计玩法
+
+把 AI Passport 变成一台随手可用的噪声观察仪：实时声压级、峰值 PK、等效声级 LEQ、50 Hz–16 kHz 实时频谱与峰值频率标注，支持 A/C/Z 计权与 FAST/SLOW 时间响应。
+
+> 本玩法为玩具级参考工具，读数未经计量校准，不能作为标准声级计，也不可用于法定、安全或职业健康相关的测量。
+
+## 玩法
+
+- 中间大数字：实时声压级（默认 A 计权、FAST）
+- 左侧卡片：PK 测量段峰值、LEQ 等效声级；安静下来后 PK 自动重置
+- 下方频谱：51 段 50 Hz–16 kHz，最高点标出峰值频率
+- 上键短按切 A/C/Z 计权，下键短按切 FAST/SLOW
+- OK 短按 HOLD 冻结画面；长按上键清零 PK/LEQ；长按下键切背光（100/60/30%）；长按 OK 进入校准态，上/下键 ±0.5 dB 微调
+- 顶栏显示电池电压与两位小数电量（如 `4.14V 96.15%`），与 HOLD/CLIP 徽标不重叠
+- 无需配网，离线运行
+
+## 构建
+
+本工程是 ESP-IDF 工程，硬件与 BSP 沿用 FoloToy 官方 AI Passport 模板。
+
+```bash
+cd ~/esp-idf
+export IDF_PYTHON_ENV_PATH=<你的 idf5.5 python env>
+source ./export.sh
+cd <本仓库>
+idf.py set-target esp32c3
+idf.py build
+```
+
+只刷应用分区：
+
+```bash
+python -m esptool --chip esp32c3 -p <端口> -b 460800 write_flash 0x10000 build/FoloToy-AI-Passport.bin
+```
+
+整片（给社区发布/网页刷机用）：
+
+```bash
+cd build
+python -m esptool --chip esp32c3 merge_bin -o <out>.bin \
+  --flash_mode dio --flash_size 8MB --flash_freq 80m \
+  0x0 bootloader/bootloader.bin 0x8000 partition_table/partition-table.bin \
+  0x10000 FoloToy-AI-Passport.bin
+```
+
+## 实现要点
+
+- `main/spl_dsp.c`：24 bit 采集 → A/C/Z 计权滤波 → FAST/SLOW 时间计权 → 峰值/Leq 统计 → 51 段频谱（FFT + 峰值频率插值）
+- `main/app_spl.c`：LVGL 界面、三键交互、HOLD、校准态、电量/电压显示；状态日志仅在主机连接时输出（脱离 USB 供电时写控制台会堵住 UI 任务）
+- `components/bsp`：板级驱动，含 `bsp_battery_soc_centi()`（CW2017 SOC 低字节按 1/256% 换算到 0.01%）
+- 采集循环前 10 帧只读不统计，第 10 帧清一次 PK/LEQ，避开 codec 起流的爆音
+
+## 已知限制
+
+- 上电/关机时扬声器有轻微“啵”声：实测为功放/电源的上电与断电瞬态（codec 初始化推迟 10 s 时该声仍出现在亮屏之前），功放常使能、电源键独立控制硬件电源，固件层无着力点；硬件侧可给功放 SD/EN 加下拉并用 RC 延后使能
+- 电量显示来自 CW2017 的估算，满充学习走不完时读数停在 96–98%，不做 100% 修正
+- 读数未经计量校准，仅玩具级参考
+
+## 许可
+
+随仓库内 `LICENSE`。硬件与板级模板版权归 FoloToy 官方工程。
