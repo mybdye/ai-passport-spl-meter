@@ -16,8 +16,9 @@ canvas per frame name and pastes each row into it, so a repeated name updates
 just the regions it re-sends.
 
 This is a development tool, not a published protocol. The community-standard
-capture path is ``FAP_SCREENSHOT_V1``; see
-``docs/reference/y2lin/serial-screenshot-protocol.zh_CN.md``.
+capture path is ``FAP_SCREENSHOT_V1``; its write-up lives in the upstream
+repository (FoloToy/ai-passport, ``docs/reference/y2lin/``) and is not
+included here.
 
 Requirements: pyserial and Pillow.
 
