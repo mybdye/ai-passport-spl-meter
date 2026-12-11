@@ -1,7 +1,7 @@
 // main/spl_dsp.h —— 分贝计的纯计算层：窗 → FFT → 单 bin 幅度 → 1/6 倍频程 → 计权。
 //
 // 这一层【不依赖】ESP-IDF、LVGL、FreeRTOS，全部是纯 C + math.h，
-// 因此可以在主机上直接跑单元测试（tests/spl_dsp_test.c）。
+// 因此可以在主机上直接跑单元测试（tests/test_spl_dsp.c）。
 // 采集、任务、界面在 app_spl.c；这里只负责"把一段 PCM 变成一组 dB 值"。
 #pragma once
 
@@ -14,11 +14,12 @@
 
 // 整数 FFT 的定标。加窗右移越少，量化底越低：>>15 时频谱硬底在 −52 dBFS，
 // 安静环境里画出来的曲线全是量化噪声。>>11 把硬底压到 −76 dBFS，
-// 代价是蝶形乘加要用 int64 中间量（Q19 数据 × Q12 旋转因子会到 2^31）。
+// 代价是蝶形乘加要用 int64 中间量（Q27 数据 × Q12 旋转因子会到 2^39）。
 #define FFT_WIN_SHIFT 11          // 加窗后的右移量，输入放大 16 倍
 // 采样位宽。ES8311 的 ADC 是 24 位，I2S 也按 24 bit 收，样本落在 ±2^23。
 // 采样点用 Q23 整数传进来，DSP 内部全程保留这 24 位的分辨率；
-// 0 dBFS 仍定义为满幅正弦，所以换算基准从这里取，别处不要再写 32768。
+// 换算基准取 2^23（满幅峰值），别处不要再写 32768。口径是"0 dBFS = 满幅峰值的
+// RMS"，所以满幅正弦读作 -3.01 dBFS（tests/test_spl_dsp.c 钉住这一条）。
 #define SPL_SAMPLE_FS 8388608.0f  // 2^23
 #define SPL_SAT_LEVEL (32000 << 8) // "接近贴顶"的判据，按 24 bit 折算
 // "这一段没有任何能量"的哨兵值。24 bit + 0 dB 增益后，同一个声压对应的 dBFS
@@ -59,7 +60,7 @@ typedef struct {
     uint32_t fs;
     int      n;                   // = SPL_FFT_N
     int16_t  win[SPL_FFT_N];      // Hann，Q15
-    int16_t  tw_cos[SPL_FFT_N / 2];   // Q14
+    int16_t  tw_cos[SPL_FFT_N / 2];   // Q12（FFT_TW_SHIFT）
     int16_t  tw_sin[SPL_FFT_N / 2];
     int32_t  re[SPL_FFT_N];
     int32_t  im[SPL_FFT_N];
@@ -78,7 +79,7 @@ typedef struct {
 void spl_dsp_init(spl_dsp_t *d, uint32_t fs);
 
 // 分析一帧：x 为 n 个 Q23（24 bit）单声道采样。
-// 输出 rms_dbfs（0 dBFS = 满幅正弦）与各频段未计权电平（dBFS，未加校准偏移）。
+// 输出 rms_dbfs（0 dBFS = 满幅峰值的 RMS，满幅正弦 ≈ -3.01 dBFS）与各频段未计权电平（dBFS，未加校准偏移）。
 void spl_dsp_frame(spl_dsp_t *d, const int32_t *x, spl_frame_t *out);
 
 // 计权修正（dB）——给主机测试用，真实路径走表。
@@ -87,5 +88,6 @@ float spl_weight_db(float freq_hz, spl_weight_t w);
 // 计权/时间常数线性换算，供表与测试共用。
 float spl_exp_alpha(float dt_s, float tau_s);
 
-// 取某个正频率 bin 的 |X|²（输出已除 N；0 dBFS 满量程 = 32768²/16）。
+// 取某个正频率 bin 的 |X|²（输出已除 N；换算到 dBFS 的分母见 spl_dsp_frame 里的
+// full_scale_sq，按 24 bit 满幅折算）。
 int64_t spl_dsp_bin_power(const spl_dsp_t *d, int k);

@@ -42,7 +42,9 @@ void spl_dsp_init(spl_dsp_t *d, uint32_t fs) {
     d->fs = fs;
     d->n = SPL_FFT_N;
 
-    // Hann 窗（周期型，cg = 0.5）
+    // Hann 窗（周期型）。幅度相干增益 cg = 0.5，用来把单根谱线还原成正弦幅度；
+    // 段能量换算用的 0.1875（3/16）是另一回事——那是功率口径的窗能量折算，
+    // 见下面段落累加处的「acc / 0.1875f」，两者不要混为一谈。
     for (int i = 0; i < SPL_FFT_N; i++) {
         const float w = 0.5f - 0.5f * cosf(2.0f * (float)M_PI * (float)i / (float)SPL_FFT_N);
         d->win[i] = (int16_t)lrintf(w * 32767.0f);
@@ -90,10 +92,10 @@ void spl_dsp_init(spl_dsp_t *d, uint32_t fs) {
 
 // 原地基 2 FFT。每个 stage 右移 1 位把不溢出这件事钉死；输出 = DFT / N。
 //
-// 全程 int32 乘法就够了：数据经 >>1 归位后 |re|,|im| <= 2^15，Q14 旋转因子
-// |w| <= 2^14，单个乘积 <= 2^29，两项相减 <= 2^30，都在 int32 里。
-// ESP32-C3 没有 FPU，int64 乘法要拆成 mul+mulh 加 64 位加减移位，
-// 换成 int32 后蝶形快一倍以上。
+// 蝶形乘加必须走 int64：加窗后 |re|,|im| 可到 2^27（24 bit 样本 × Q15 窗 >>11），
+// Q12 旋转因子 |w| <= 2^12，单个乘积到 2^39、两项相减到 2^40，int32 装不下；
+// 右移 12 位后结果回落到 2^28 以内，存回 int32 没问题。
+// ESP32-C3 上 64 位乘只是 mul+mulh，代价可忽略。
 static void fft_radix2(spl_dsp_t *d) {
     const int n = d->n;
     int32_t *re = d->re, *im = d->im;
@@ -117,7 +119,7 @@ static void fft_radix2(spl_dsp_t *d) {
                 const int tw = k * step;
                 const int32_t wr = d->tw_cos[tw], wi = d->tw_sin[tw];
                 const int32_t br = rp[k + half], bi = ip[k + half];
-                // int64 中间量：输入已放大 16 倍（Q19），Q12 旋转因子的乘积到 2^31，
+                // int64 中间量：输入已放大 16 倍（Q27），Q12 旋转因子的乘积到 2^39，
                 // 用 int32 会溢出；RISC-V 上 64 位乘只有两三条 mul/mulh，代价可忽略。
                 const int32_t tr = (int32_t)(((int64_t)br * wr - (int64_t)bi * wi) >> FFT_TW_SHIFT);
                 const int32_t ti = (int32_t)(((int64_t)br * wi + (int64_t)bi * wr) >> FFT_TW_SHIFT);
@@ -203,7 +205,8 @@ void spl_dsp_frame(spl_dsp_t *d, const int32_t *x, spl_frame_t *out) {
 
     // 加窗右移量越小，进来时数值越大、量化底越低；能量换算要按这个倍数补回去。
     const float fft_pow_gain = (float)(1u << (2 * (15 - FFT_WIN_SHIFT)));
-    // 0 dBFS = 24 bit 满幅正弦；分母随位宽等比放大 2^16，dBFS 的口径与 16 bit 时一致
+    // 0 dBFS = 24 bit 满幅峰值的 RMS（满幅正弦因此读 -3.01 dBFS）；
+    // 分母按 24 bit 满幅折算，dBFS 的口径与 16 bit 时一致
     const float full_scale_sq = (SPL_SAMPLE_FS * SPL_SAMPLE_FS) / 16.0f;
     // 全谱累加：时域总 RMS 含 0~16 kHz 全部能量，计权修正必须按同样的范围算，
     // 否则 50 Hz 以下（频谱图没画出来、但房间里确实存在）的能量会按 0 dB 通过。

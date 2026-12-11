@@ -1,4 +1,4 @@
-// main/app_spl.c —— "dB 计"应用：ES8311 麦克风 → 512 点 FFT → 声压级 + 1/3 倍频程频谱。
+// main/app_spl.c —— "dB 计"应用：ES8311 麦克风 → 4096 点 FFT → 声压级 + 1/6 倍频程频谱（51 段，50 Hz–16 kHz）。
 //
 // 三个线程/上下文，边界很清楚：
 //   audio_task   只做采集 + 计算（阻塞在 bsp_audio_read），结果进 s_meter（互斥量保护）
@@ -30,8 +30,12 @@
 
 static const char *TAG = "app_spl";
 
+// 运行期日志只在主机连着时发：控制台走 USB Serial/JTAG，拔线后没有消费者，
+// 写满 FIFO 会把调用方堵住（UI 定时器被堵死 42 分钟就是它）。
+static inline bool log_ok(void) { return usb_serial_jtag_is_connected(); }
+
 #define SPL_FS        32000
-#define SPL_FRAME_N   SPL_FFT_N                 // 2048 → 64 ms / 4096 → 128 ms
+#define SPL_FRAME_N   SPL_FFT_N                 // 4096 点 → 128 ms
 #define SPL_FRAME_S   ((float)SPL_FRAME_N / (float)SPL_FS)
 #define SPL_UI_MS     100
 
@@ -89,7 +93,8 @@ static volatile bool   s_stop;
 static ui_state_t s_ui = { .bl_level = 0 };
 // 0 dB PGA + 24 bit 的起点。旧配置是 30 dB PGA 时的 100.0，这里差的就是那 30 dB PGA。
 static float s_cal_db = 134.3f;
-static bool  s_bat_ok;
+static bool  s_bat_ok;        // 电量计可读（只有芯片无应答这类硬失败才为假）
+static bool  s_bat_degraded;  // 软降级：首次 SOC 未就绪，读数照常尝试，追上来自愈
 
 static lv_obj_t *s_screen;
 static lv_obj_t *s_lbl_spl;
@@ -105,8 +110,6 @@ static lv_obj_t *s_lbl_fpk;
 static lv_obj_t *s_peak_dot;
 static lv_obj_t *s_lbl_hint;
 static lv_obj_t *s_lbl_clip;
-static lv_obj_t *s_curve;                       // 频谱曲线（dB vs 频率）
-static lv_obj_t *s_curve_pk;                    // 峰值保持曲线
 static lv_point_precise_t s_pts[SPL_BANDS];
 static lv_point_precise_t s_pts_pk[SPL_BANDS];
 static lv_timer_t *s_timer;
@@ -141,7 +144,6 @@ static volatile uint32_t s_ui_period_us;   // 最近 10 个 tick 的平均周期
 static spl_snapshot_t s_log_snap;
 // 电量读数缓存在 UI 线程刷新，串口日志直接取缓存：
 // I2C 两次读虽然只要 <1 ms，但落在采集线程里就有机会挤掉一帧。
-static volatile int s_bat_soc = -1;
 static volatile int s_bat_soc_centi = -1;
 static volatile int s_bat_mv = -1;
 
@@ -172,7 +174,7 @@ static void audio_task(void *arg) {
         return;
     }
 
-    ESP_LOGI(TAG, "采集开始: %d Hz / 16 bit, 帧长 %d 点 (%.0f ms)",
+    ESP_LOGI(TAG, "采集开始: %d Hz / 24 bit（32 位帧）, 帧长 %d 点 (%.0f ms)",
              SPL_FS, SPL_FRAME_N, SPL_FRAME_S * 1000.0f);
 
     uint32_t frames = 0;
@@ -183,7 +185,7 @@ static void audio_task(void *arg) {
             for (int i = 0; i < RCHUNK; i++) mono[off + i] = raw[i] >> 8;   // 左对齐 24 位 → Q23
         }
         if (!ok) {
-            ESP_LOGW(TAG, "读麦克风失败");
+            if (log_ok()) ESP_LOGW(TAG, "读麦克风失败");
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
@@ -199,7 +201,7 @@ static void audio_task(void *arg) {
                     spl_meter_reset_leq(&s_meter);
                     xSemaphoreGive(s_lock);
                 }
-                ESP_LOGI(TAG, "暖机 10 帧，PK/LEQ 已清零");
+                if (log_ok()) ESP_LOGI(TAG, "暖机 10 帧，PK/LEQ 已清零");
             }
             continue;
         }
@@ -254,20 +256,6 @@ static void fmt_hz_short(char *out, size_t n, float hz) {
     }
 }
 
-// 频率：小于 1 kHz 用 Hz，以上用 kHz（两位小数），都没有则显示 ---
-static void fmt_hz(char *out, size_t n, float hz) {
-    if (hz < 20.0f) {
-        snprintf(out, n, "---");
-        return;
-    }
-    if (hz < 1000.0f) {
-        snprintf(out, n, "%d Hz", (int)lrintf(hz));
-    } else {
-        const int c = (int)lrintf(hz / 10.0f);      // 单位 0.01 kHz
-        snprintf(out, n, "%d.%02d kHz", c / 100, c % 100);
-    }
-}
-
 static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t color);
 
 static lv_obj_t *make_label_soft(lv_obj_t *parent, const lv_font_t *font, uint32_t color) {
@@ -295,8 +283,6 @@ static void place_reading(void) {
 static uint32_t   s_plot_npts = SPL_BANDS;
 static lv_color_t s_curve_color;
 static lv_obj_t  *s_plot_panel;
-static lv_obj_t  *s_cal_cover;
-static bool       s_plot_blank;        // 校准态：曲线整块不画，只留网格
 static bool       s_have_data;         // 是否已有有效频谱（开机头几帧全是无效值）
 
 static void grid_draw_cb(lv_event_t *e) {
@@ -308,16 +294,9 @@ static void grid_draw_cb(lv_event_t *e) {
     rd.radius = 0;
     rd.border_width = 0;
 
-    // 校准态：先把整块底板刷成底色，再画网格。只靠 invalidate 清不掉旧曲线
-    // （实测 flush 侧不会重绘这块区域），这里直接覆盖最稳。
-    if (s_plot_blank) {
-        lv_draw_rect_dsc_t bg;
-        lv_draw_rect_dsc_init(&bg);
-        bg.bg_opa = LV_OPA_COVER;
-        bg.bg_color = lv_color_hex(C_PANEL);
-        const lv_area_t full = { 4, BAR_TOP - 6, 235, BAR_BOTTOM + 6 };
-        lv_draw_rect(layer, &bg, &full);
-    }
+    // 网格与刻度在这里一次自绘完（见下方 dB 标注）。
+    // 校准态不需要额外铺底：进校准态时曲线点直接被压到 0 dB 行
+    // （见 ui_render_snapshot），原先靠 s_plot_blank 整块铺底的分支已删除。
 
     const int32_t gx0 = BAR_X0;
     const int32_t gx1 = BAR_X0 + BAR_PITCH * (SPL_BANDS - 1) + BAR_W - 1;
@@ -342,7 +321,7 @@ static void grid_draw_cb(lv_event_t *e) {
     // 曲线也画在这里：同一个对象、同一次绘制，才能按"变化的列"局部失效
     lv_draw_line_dsc_t lnd;
     // 没有有效数据就别画：全 -140 会被夹到 0 dB，画出来是一条贴着底边的假平线
-    const int npts = (s_plot_blank || !s_have_data)
+    const int npts = (!s_have_data)
                          ? 1 : (s_plot_npts > 1 ? s_plot_npts : SPL_BANDS);
 
     lv_draw_line_dsc_init(&lnd);
@@ -494,7 +473,7 @@ static void ui_build(void) {
     s_lbl_fpk = make_label(s_screen, &lv_font_montserrat_14, C_INK);
     lv_label_set_text(s_lbl_fpk, "---");
     lv_obj_set_style_bg_color(s_lbl_fpk, lv_color_hex(C_PANEL), 0);
-    lv_obj_set_style_bg_opa(s_lbl_fpk, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_opa(s_lbl_fpk, LV_OPA_50, 0);
     lv_obj_set_style_radius(s_lbl_fpk, 3, 0);
     lv_obj_set_style_pad_hor(s_lbl_fpk, 3, 0);
     lv_obj_set_style_pad_ver(s_lbl_fpk, 1, 0);
@@ -512,22 +491,12 @@ static void ui_build(void) {
     // 网格与 dB 标注不再用 16 个独立对象，而是在面板的 DRAW_MAIN 里一次画完：
     // 曲线一失效，这片区域里的每个对象都要重新走一遍样式解析 + 绘制，
     // 把固定层压成一次自绘能把这条开销从 20 个对象降到 1 个。
-    // 校准态用它整块盖住频谱区：新显形的对象 LVGL 一定会重绘那块区域，
-    // 只靠 invalidate 清不掉历史残留（实测）。
-    s_cal_cover = lv_obj_create(s_screen);
-    lv_obj_remove_style_all(s_cal_cover);
-    lv_obj_set_pos(s_cal_cover, 4, BAR_TOP - 6);
-    lv_obj_set_size(s_cal_cover, LCD_W - 8, BAR_AREA_H + 12);
-    lv_obj_set_style_bg_color(s_cal_cover, lv_color_hex(C_BG), 0);
-    lv_obj_set_style_bg_opa(s_cal_cover, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(s_cal_cover, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(s_cal_cover, LV_OBJ_FLAG_HIDDEN);
 
     s_plot_panel = panel;
     s_curve_color = lv_color_hex(C_GREEN);
     lv_obj_add_event_cb(panel, grid_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
 
-    // 频谱曲线：横轴按 1/3 倍频程索引（已经是对数刻度），纵轴 dB
+    // 频谱曲线：横轴按 1/6 倍频程索引（已经是对数刻度），纵轴 dB
     for (int b = 0; b < SPL_BANDS; b++) {
         const int x = BAR_X0 + b * BAR_PITCH + BAR_W / 2;
         s_pts[b].x = (lv_value_precise_t)x;
@@ -670,46 +639,27 @@ static void ui_render_snapshot(const spl_snapshot_t *snap) {
         s_prev_flags = flags;
     }
 
-    if (cal) return;        // 校准态：曲线已归零，不再跟实时数据
+    // 校准态：曲线点已被压到 0 dB 行（见上面的 cal 分支），不再跟实时数据。
+    // 这里 return 就是最终设计：校准态显示"曲线压在 0 dB 网格线上"，各项读数
+    // 归零、峰频标注隐藏。曾有一版想"进校准态把曲线整块清空、只留网格"，
+    // 但被这行早退挡住从未生效（自 v1.31 起是死代码），2026-12-11 已整块删除，
+    // 连同那个从不显示的 s_cal_cover 对象。别再恢复那套逻辑。
+    if (cal) return;
 
-    // 校准态只调偏移值，谱线留着就是"冻结的旧读数"，会被误当成当前值：
-    // 整块清空（面板重画一次，只留网格与刻度）。
-    if (cal) {
-        if (!s_plot_blank) {
-            s_plot_blank = true;
-            if (s_cal_cover) lv_obj_clear_flag(s_cal_cover, LV_OBJ_FLAG_HIDDEN);
-            for (int b = 0; b < SPL_BANDS; b++) {
-                s_pts[b].y = -40;
-                s_pts_pk[b].y = -40;
-            }
-            lv_obj_invalidate(lv_screen_active());
-        }
-        return;
-    }
-    if (s_plot_blank) {
-        s_plot_blank = false;
-        s_curve_color = lv_color_hex(C_GREEN);
-        if (s_cal_cover) lv_obj_add_flag(s_cal_cover, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_invalidate(lv_screen_active());
-    }
-
-    // 频谱曲线：先算好所有点，再按"最大变化"决定要不要重新下点
-    float mx = DB_FLOOR, dmax = 0.0f, dmax_pk = 0.0f;
+    // 频谱曲线：先算好所有点，再按"变了的列"决定局部失效范围
+    float mx = DB_FLOOR;
     for (int b = 0; b < SPL_BANDS; b++) {
         const int y = BAR_BOTTOM - db_to_px(snap->band_db[b]);
         const int yp = BAR_BOTTOM - db_to_px(snap->band_peak_db[b]);
         s_pts[b].y = (lv_value_precise_t)y;
         s_pts_pk[b].y = (lv_value_precise_t)yp;
         if (snap->band_db[b] > mx) mx = snap->band_db[b];
+        // 只置 true、从不回 false：单帧数据全无效时曲线会闪一下（先退回 1 点再
+        // 恢复正常），这个抖动比"偶尔多画一帧旧曲线"更难接受，所以有意不复位。
         if (snap->band_db[b] > SPL_DB_NONE + 1.0f) s_have_data = true;
         if (mode_chg) {
             s_prev_band[b] = snap->band_db[b];
             s_prev_band_pk[b] = snap->band_peak_db[b];
-        } else {
-            const float d = fabsf(snap->band_db[b] - s_prev_band[b]);
-            const float dp = fabsf(snap->band_peak_db[b] - s_prev_band_pk[b]);
-            if (d > dmax) dmax = d;
-            if (dp > dmax_pk) dmax_pk = dp;
         }
     }
     // 超出奈奎斯特的频段没有有效数据，曲线就画到最后一个有效段为止，
@@ -835,15 +785,28 @@ static void log_line(const spl_snapshot_t *snap) {
     }
 }
 
+// 低于这个电压带不动 3.3V 供电链路（CW2017 冷启动会读到 0），与 BSP 的就绪判据同口径；
+// 低于它就不显示电压，免得顶栏冒出 0.00V。
+#define BAT_MV_MIN_PLAUSIBLE 2500
+
 static void ui_update_battery(void) {
     static int s_prev_centi = -2;
     static int s_prev_mv = -2;
+    // 软降级期间照常读：soc_centi()/mv() 直接读芯片，SOC 还没算出来时前者返回 -1，
+    // 电量计追上来后自然就有值，不需要重试 init（重试会阻塞等 5 s）。
     const int centi = s_bat_ok ? bsp_battery_soc_centi() : -1;
     const int soc   = (centi < 0) ? -1 : centi / 100;
-    const int mv    = s_bat_ok ? bsp_battery_mv() : -1;
-    s_bat_soc = soc;
+    const int mv_raw = s_bat_ok ? bsp_battery_mv() : -1;
+    const int mv    = (mv_raw >= BAT_MV_MIN_PLAUSIBLE) ? mv_raw : -1;
     s_bat_soc_centi = centi;
     s_bat_mv = mv;
+    if (s_bat_degraded && centi >= 0) {
+        s_bat_degraded = false;
+        if (log_ok()) {
+            ESP_LOGI(TAG, "CW2017 读数已就绪: %d.%02d%%%s", centi / 100, centi % 100,
+                     (mv > 0) ? "" : "（电压未就绪）");
+        }
+    }
     if (centi == s_prev_centi && mv == s_prev_mv) return;
     s_prev_centi = centi;
     s_prev_mv = mv;
@@ -922,8 +885,16 @@ esp_err_t app_spl_start(void) {
     if (!s_lock) return ESP_ERR_NO_MEM;
 
     cal_load();
-    s_bat_ok = (bsp_battery_init() == ESP_OK);
-    if (!s_bat_ok) ESP_LOGW(TAG, "CW2017 无应答，电量显示为 --%%");
+    const esp_err_t bat_err = bsp_battery_init();
+    // ESP_ERR_TIMEOUT 是软降级：句柄保留、soc()/mv() 照常读芯片，只是首次 SOC 还没算出来。
+    // 以前只认 ESP_OK，一次超时就整场显示 --%；现在继续按周期读，电量计追上来就自愈。
+    s_bat_ok = (bat_err == ESP_OK || bat_err == ESP_ERR_TIMEOUT);
+    s_bat_degraded = (bat_err == ESP_ERR_TIMEOUT);
+    if (s_bat_degraded) {
+        ESP_LOGW(TAG, "CW2017 首次 SOC 未就绪（软降级），读数就绪后自动显示");
+    } else if (!s_bat_ok) {
+        ESP_LOGW(TAG, "CW2017 不可用（%s），电量显示为 --%%", esp_err_to_name(bat_err));
+    }
     spl_meter_init(&s_meter, SPL_FS, SPL_FRAME_S, s_cal_db - SPL_MIC_PGA_DB);
     spl_meter_snapshot(&s_meter, &s_snap);
     s_frozen = s_snap;
@@ -942,11 +913,11 @@ esp_err_t app_spl_start(void) {
     return ESP_OK;
 }
 
-// 仅调试（抓屏脚本用）：直接摆好计权/时间常数/HOLD 状态，免去手动按键。
+// 按键入口：由 main 的输入任务转发（抓屏脚本也走这里摆计权/时间常数/HOLD 状态）。
 void app_spl_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
     if (!s_lock) return;
     // 按键事件自证：诊断咔哒屏蔽时，用它对齐"按了几次 / 声学上出现几次"。
-    ESP_LOGI(TAG, "KEY btn=%d ev=%d", (int)btn, (int)ev);
+    if (log_ok()) ESP_LOGI(TAG, "KEY btn=%d ev=%d", (int)btn, (int)ev);
 
     // 按键的"哒"一声会从麦克风灌进去，把 PK 顶到接近满幅、点亮削顶。
     // 先在采集锁里把这一下撤掉，再走正常逻辑。
@@ -968,7 +939,7 @@ void app_spl_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
     // 冻结的画面应当是一张照片：改计权、改时间常数、清零峰值都会让照片和数字对不上。
     if (s_ui.frozen && !(btn == BSP_BTN_OK && ev == BSP_BTN_CLICK) &&
         !(btn == BSP_BTN_DOWN && ev == BSP_BTN_LONG)) {
-        ESP_LOGI(TAG, "HOLD 中，忽略按键");
+        if (log_ok()) ESP_LOGI(TAG, "HOLD 中，忽略按键");
         return;
     }
 
@@ -990,7 +961,7 @@ void app_spl_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
                 xSemaphoreGive(s_lock);
             }
             cal_save(s_cal_db);
-            ESP_LOGI(TAG, "校准偏移已保存: %.1f dB", (double)s_cal_db);
+            if (log_ok()) ESP_LOGI(TAG, "校准偏移已保存: %.1f dB", (double)s_cal_db);
             return;
         }
         if (btn == BSP_BTN_OK) {
@@ -1010,14 +981,14 @@ void app_spl_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
                 spl_meter_snapshot(&s_meter, &s_snap);
                 xSemaphoreGive(s_lock);
             }
-            ESP_LOGI(TAG, "峰值 / Leq 已清零");
+            if (log_ok()) ESP_LOGI(TAG, "峰值 / Leq 已清零");
             return;
         }
         if (btn == BSP_BTN_DOWN) {
             static const uint8_t k_bl[] = { 100, 60, 30 };
             s_ui.bl_level = (uint8_t)((s_ui.bl_level + 1) % 3);
             bsp_display_backlight(k_bl[s_ui.bl_level]);
-            ESP_LOGI(TAG, "背光 %u%%", (unsigned)k_bl[s_ui.bl_level]);
+            if (log_ok()) ESP_LOGI(TAG, "背光 %u%%", (unsigned)k_bl[s_ui.bl_level]);
             return;
         }
         return;
