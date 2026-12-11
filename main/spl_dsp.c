@@ -57,24 +57,47 @@ void spl_dsp_init(spl_dsp_t *d, uint32_t fs) {
         d->tw_sin[k] = (int16_t)lrintf(sinf(a) * 4096.0f);
     }
 
-    // 每段频带对应的 bin 区间（按 ±1/12 倍频程边界，至少覆盖中心 bin）
+    // 每段的 bin 归属：按每个 bin 自己的对数频率就近归段，
+    // b = round(6·log2(f / 50))，即"离哪个 1/6 倍频程中心更近就归谁"。
+    // 旧实现用 ceil/floor 段边界、再强行把中心 bin 塞进去，在 4096 点上留下
+    // 13 处相邻段共用 bin（低频段虚高）和 14 处不属于任何段的 bin（落在那里的
+    // 纯音在曲线上完全消失，总声级却正常）。就近归属天然不重不漏。
+    // 代价：50 Hz 段带宽 5.8 Hz 比一个 bin 还窄，按就近归属会没有任何 bin，
+    // 标记为 band_empty，由 spl_dsp_frame 用相邻段插值补一个值（只为曲线连续）。
     const float bin_hz = (float)fs / (float)SPL_FFT_N;
     for (int b = 0; b < SPL_BANDS; b++) {
-        const float fc = (float)k_band_center[b];
-        const float lo = fc / 1.05946309f;   // 2^(1/12)，1/6 倍频程的半带宽
-        const float hi = fc * 1.05946309f;
-        int ilo = (int)ceilf(lo / bin_hz);
-        int ihi = (int)floorf(hi / bin_hz);
-        const int ic = (int)lrintf(fc / bin_hz);
-        if (ilo < 1) ilo = 1;
-        if (ihi < ilo) ihi = ilo;
-        if (ilo > ic) ilo = ic;
-        if (ihi < ic) ihi = ic;
-        if (ilo > SPL_FFT_N / 2 - 1) ilo = SPL_FFT_N / 2 - 1;
-        if (ihi > SPL_FFT_N / 2 - 1) ihi = SPL_FFT_N / 2 - 1;
-        d->band_lo[b] = (int16_t)ilo;
-        d->band_hi[b] = (int16_t)ihi;
+        d->band_lo[b] = INT16_MAX;
+        d->band_hi[b] = -1;
+        d->band_empty[b] = 0;
         d->band_center_hz[b] = k_band_center[b];
+    }
+    for (int k = 1; k < SPL_FFT_N / 2; k++) {
+        const float f = (float)k * bin_hz;
+        int b = (int)lrintf(6.0f * log2f(f / (float)k_band_center[0]));
+        if (b < 0) {
+            // 47 Hz 附近那个 bin（46.9 Hz）离 50 Hz 段中心不到半个 1/6 倍频程，
+            // 仍归给 50 Hz 段，否则它的能量会从 51 段里漏掉：54.7 Hz 纯音在
+            // Hann 主瓣里约有 25% 的能量落在这个 bin 上，丢掉它单段就少 1.8 dB。
+            // 代价是 50 Hz 段实际测的是 46.9 Hz 那根线，低于段中心半个刻度——
+            // 低频这一段本来就只有趋势意义。
+            if (b == -1) b = 0;
+            else continue;
+        }
+        if (b >= SPL_BANDS) b = SPL_BANDS - 1;
+        if (k < d->band_lo[b]) d->band_lo[b] = (int16_t)k;
+        if (k > d->band_hi[b]) d->band_hi[b] = (int16_t)k;
+    }
+    // 50 Hz 段下界（47.2 Hz）对应的 bin：lf 只累加 1..lf_hi-1
+    d->lf_hi = (int16_t)lrintf((float)k_band_center[0] / 1.05946309f / bin_hz);
+    if (d->lf_hi < 2) d->lf_hi = 2;
+    for (int b = 0; b < SPL_BANDS; b++) {
+        if (d->band_hi[b] >= d->band_lo[b]) continue;
+        // 空段：找出最近的一个 bin，只给峰值频率细化用
+        d->band_empty[b] = 1;
+        int k = (int)lrintf((float)k_band_center[b] / bin_hz);
+        if (k < 2) k = 2;
+        if (k > SPL_FFT_N / 2 - 2) k = SPL_FFT_N / 2 - 2;
+        d->band_lo[b] = d->band_hi[b] = (int16_t)k;
     }
 
     // 逐 bin 计权表：第 k 个 bin 的频率就是 k·fs/N，直接按它算 A/C 的线性倍数。
@@ -222,11 +245,9 @@ void spl_dsp_frame(spl_dsp_t *d, const int32_t *x, spl_frame_t *out) {
     out->spec_wdb_c = (all_c > 0.0f) ? 10.0f * log10f(all_c / all) : 0.0f;
 
     float lf = 0.0f;
-    if (d->band_lo[0] > 1) {
-        for (int k = 1; k < d->band_lo[0]; k++) {
-            const int32_t r = d->re[k], i2 = d->im[k];
-            lf += (float)((int64_t)r * r + (int64_t)i2 * i2);
-        }
+    for (int k = 1; k < d->lf_hi; k++) {
+        const int32_t r = d->re[k], i2 = d->im[k];
+        lf += (float)((int64_t)r * r + (int64_t)i2 * i2);
     }
     out->lf_dbfs = (lf > 0.0f)
         ? 10.0f * log10f((lf / 0.1875f) / (full_scale_sq * 16.0f * fft_pow_gain))
@@ -236,7 +257,7 @@ void spl_dsp_frame(spl_dsp_t *d, const int32_t *x, spl_frame_t *out) {
         int klo = d->band_lo[b];
         int khi = d->band_hi[b];
         if (khi > d->n / 2 - 1) khi = d->n / 2 - 1;
-        if (klo > khi) {
+        if (d->band_empty[b] || klo > khi) {
             out->band_db[b] = SPL_DB_NONE;
             out->band_wdb_a[b] = SPL_DB_NONE;
             out->band_wdb_c[b] = SPL_DB_NONE;
@@ -267,6 +288,30 @@ void spl_dsp_frame(spl_dsp_t *d, const int32_t *x, spl_frame_t *out) {
             out->band_wdb_a[b] = SPL_DB_NONE;
             out->band_wdb_c[b] = SPL_DB_NONE;
         }
+    }
+
+    // 空段补齐：50 Hz 这一档的 1/6 倍频程带宽只有 5.8 Hz，比一个 bin（7.8 Hz）
+    // 还窄，落在 46.9 与 54.7 两个 bin 中间，按就近归属谁都拿不到。这里在【对数域
+    // 做相邻段线性插值】把曲线接上——它只为视觉连续，不是带内积分，不要拿它当
+    // 50 Hz 的精确电平。计权修正改用该段中心频率直接查表（该段没有自己的 bin）。
+    for (int b = 0; b < SPL_BANDS; b++) {
+        if (out->band_db[b] > SPL_DB_NONE + 1.0f) continue;
+        int l = b - 1;
+        while (l >= 0 && out->band_db[l] <= SPL_DB_NONE + 1.0f) l--;
+        int r = b + 1;
+        while (r < SPL_BANDS && out->band_db[r] <= SPL_DB_NONE + 1.0f) r++;
+        if (l >= 0 && r < SPL_BANDS) {
+            const float t = (float)(b - l) / (float)(r - l);
+            out->band_db[b] = out->band_db[l] + (out->band_db[r] - out->band_db[l]) * t;
+        } else if (l >= 0) {
+            out->band_db[b] = out->band_db[l];
+        } else if (r < SPL_BANDS) {
+            out->band_db[b] = out->band_db[r];
+        } else {
+            continue;                       // 整帧都没有有效段，保持 -140
+        }
+        out->band_wdb_a[b] = spl_weight_db((float)d->band_center_hz[b], SPL_WEIGHT_A);
+        out->band_wdb_c[b] = spl_weight_db((float)d->band_center_hz[b], SPL_WEIGHT_C);
     }
 }
 

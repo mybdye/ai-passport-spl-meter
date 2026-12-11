@@ -111,6 +111,89 @@ static void test_band_energy_sum(void) {
     check("白噪声 各段相加 vs 总 RMS", 10.0 * log10(sum) - f.rms_dbfs, 0.0, 1.0);
 }
 
+// 段表在【设备真实配置】32 kHz 下必须不重不漏。
+// 旧实现在 32 kHz 上留下 13 处相邻段共用 bin（低频虚高）和 14 处不属于任何段的
+// bin（落在那里的纯音在曲线上完全消失、总声级却正常）。16 kHz 下 bin 只有 3.9 Hz，
+// 50 Hz 段装得下一个 bin，这个缺陷不会显形，所以必须单独用 32 kHz 测。
+static void test_band_table_32k(void) {
+    static spl_dsp_t d;
+    spl_dsp_init(&d, 32000);
+    const int n2 = d.n / 2;
+    const float bin_hz = (float)d.fs / (float)d.n;
+
+    int dup = 0, hole = 0, empty = 0;
+    for (int k = 1; k < n2; k++) {
+        const float f = (float)k * bin_hz;
+        if (f < (float)d.band_center_hz[0] / 1.05946309f) continue;   // 50 Hz 以下不算漏
+        int hit = 0;
+        for (int b = 0; b < SPL_BANDS; b++) {
+            if (d.band_empty[b]) continue;
+            if (k >= d.band_lo[b] && k <= d.band_hi[b]) hit++;
+        }
+        if (hit > 1) dup++;
+        if (hit == 0) hole++;
+    }
+    for (int b = 0; b < SPL_BANDS; b++) empty += d.band_empty[b] ? 1 : 0;
+
+    check("32k 段表 重复归属的 bin", dup, 0, 0);
+    check("32k 段表 漏掉的 bin", hole, 0, 0);
+    // 46.9 Hz 那个 bin 归给 50 Hz 段做能量兜底，所以不该有空段
+    check("32k 段表 空段个数", empty, 0, 0);
+    check("32k 段表 50Hz 段有 bin", d.band_lo[0] <= d.band_hi[0] ? 1.0 : 0.0, 1.0, 0);
+    check("32k 段表 50Hz 下界 bin", d.lf_hi, 6, 0);
+}
+
+// 落在旧实现空隙里的纯音（296.9 Hz = bin 38，正好卡在 280 与 315 之间）
+// 必须落到最近的段上，而不是在曲线上整段消失。
+static void test_hole_tone_32k(void) {
+    static spl_dsp_t d;
+    static spl_frame_t f;
+    static int32_t buf[SPL_FFT_N];
+    spl_dsp_init(&d, 32000);
+
+    fill_sine(buf, SPL_FFT_N, 296.875, 32000, 8388608.0 * 0.5);
+    spl_dsp_frame(&d, buf, &f);
+
+    const int b = band_of(&d, 280.0);
+    check("296.9 Hz 纯音落在 280 Hz 段", f.band_db[b] - f.rms_dbfs, 0.0, 1.5);
+    // 315 Hz 段拿到的是窗泄漏的尾巴，只要求"不是空的"
+    check("296.9 Hz 纯音 315 Hz 段有值", f.band_db[band_of(&d, 315.0)] > -60.0, 1.0, 0);
+}
+
+// 54.7 Hz（bin 7）的 Hann 主瓣会把能量漏到 bin 6 和 bin 8，分属 50/56/63 三段。
+// 低频每段比一个 Hann 主瓣还窄，单段拿不满是物理事实；要保证的是【三段能量之和
+// 等于总 RMS】，即能量没有从段表里漏掉或重复计入。
+static void test_low_band_energy_32k(void) {
+    static spl_dsp_t d;
+    static spl_frame_t f;
+    static int32_t buf[SPL_FFT_N];
+    spl_dsp_init(&d, 32000);
+
+    fill_sine(buf, SPL_FFT_N, 54.6875, 32000, 8388608.0 * 0.5);
+    spl_dsp_frame(&d, buf, &f);
+
+    const int b50 = band_of(&d, 50.0), b56 = band_of(&d, 56.0), b63 = band_of(&d, 63.0);
+    check("54.7 Hz 纯音 50 Hz 段有值", f.band_db[b50] > -60.0, 1.0, 0);
+    check("54.7 Hz 纯音 56 Hz 段有值", f.band_db[b56] > -60.0, 1.0, 0);
+    double s3 = pow(10.0, f.band_db[b50] / 10.0) +
+                pow(10.0, f.band_db[b56] / 10.0) +
+                pow(10.0, f.band_db[b63] / 10.0);
+    check("54.7 Hz 纯音 50/56/63 三段能量和 vs 总 RMS",
+          10.0 * log10(s3) - f.rms_dbfs, 0.0, 0.6);
+
+    // 白噪声下低频不再重复计入，段总和对得上全谱
+    srand(11);
+    for (int i = 0; i < SPL_FFT_N; i++) {
+        buf[i] = (int32_t)((rand() / (double)RAND_MAX * 2.0 - 1.0) * 8000.0 * 256.0);
+    }
+    spl_dsp_frame(&d, buf, &f);
+    double sum = 0.0;
+    for (int b = 0; b < SPL_BANDS; b++) {
+        if (f.band_db[b] > -99.0f) sum += pow(10.0, f.band_db[b] / 10.0);
+    }
+    check("32k 白噪声 各段相加 vs 总 RMS", 10.0 * log10(sum) - f.rms_dbfs, 0.0, 1.0);
+}
+
 static void test_meter(void) {
     static spl_meter_t m;
     static spl_snapshot_t s;
@@ -382,6 +465,9 @@ int main(void) {
     test_weighting();
     test_fft_scaling();
     test_band_energy_sum();
+    test_band_table_32k();
+    test_hole_tone_32k();
+    test_low_band_energy_32k();
     test_meter();
     test_leq();
     test_key_mask();

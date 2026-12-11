@@ -66,6 +66,13 @@ typedef struct {
     int32_t  im[SPL_FFT_N];
     int16_t  band_lo[SPL_BANDS];  // 包含
     int16_t  band_hi[SPL_BANDS];  // 包含
+    // 该段是否"没有自己的 bin"。4096 点 @32 kHz 下 50 Hz 段带宽 5.8 Hz 比一个
+    // bin（7.8 Hz）还窄，会落到空段：积分时跳过、由 spl_dsp_frame 用相邻段插值，
+    // 但 band_lo/hi 仍指向最近的 bin，供峰值频率细化使用。
+    uint8_t  band_empty[SPL_BANDS];
+    // 50 Hz 段下界对应的 bin（不含），lf_dbfs 只累加 1..lf_hi-1，
+    // 不能再用 band_lo[0]——它可能是空段。
+    int16_t  lf_hi;
     uint16_t band_center_hz[SPL_BANDS];
     // 计权按【每个 bin 自己的频率】算：Hann 窗的主瓣会把一个纯音的能量漏到相邻
     // 频段，如果整段套中心频率的衰减值，漏出去的那部分会被多衰减一次——
